@@ -106,8 +106,16 @@ jobs:
       actions: write
       contents: read
     steps:
+      - name: 检出本次提交的补丁和检查脚本
+        uses: actions/checkout@v6
+        with:
+          path: patch-kit
+          persist-credentials: false
+
       - name: 安装环境依赖+初始化源码仓库及llvm-clang19工具链
         run: |
+          echo "PATCH_DIR=$GITHUB_WORKSPACE/patch-kit" >> "$GITHUB_ENV"
+          echo "APPLY_PATCH=$GITHUB_WORKSPACE/patch-kit/.github/scripts/apply-patch.sh" >> "$GITHUB_ENV"
           rm -rf kernel_workspace
           mkdir kernel_workspace
           cd kernel_workspace
@@ -278,8 +286,11 @@ jobs:
             sed -i "s/KSU_VERSION_TAG_FALLBACK := v0.0.1/KSU_VERSION_TAG_FALLBACK := $KSU_GIT_TAG/g" kernel/Kbuild
             #为KernelSU Next添加WildKSU管理器支持
             cd ../common/drivers/kernelsu
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/apk_sign.patch
-            patch -p2 -N -F 3 < apk_sign.patch || true
+            # 新版 KernelSU Next 将 apk_sign.c 移到了 manager/。
+            if [[ -f manager/apk_sign.c ]]; then
+              cd manager
+            fi
+            bash "$APPLY_PATCH" "$PATCH_DIR/other_patch/apk_sign.patch" 2
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             echo "正在配置原版 KernelSU (tiann/KernelSU)..."
             curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
@@ -299,41 +310,34 @@ jobs:
           if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
             echo "正在添加susfs补丁..."
             git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
-            cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch ./common/
             cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
             cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
             cd ./common
-            patch -p1 -F 3 < 50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
+            bash "$APPLY_PATCH" "../susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
             cd ..
           else
             echo "已选择无内置KernelSU模式，跳过susfs配置..."
           fi
           if [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             echo "正在为原版 KernelSU (tiann/KernelSU)添加补丁..."
-            cp ./susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./KernelSU/
             cd ./KernelSU
-            patch -p1 -F 3 < 10_enable_susfs_for_ksu.patch || true
+            bash "$APPLY_PATCH" ../susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch
           fi
           
       - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
         if: inputs.lz4_enable
         run: |
           echo "正在添加lz4 1.10.0 & zstd 1.5.7补丁…"
-          cd kernel_workspace
-          git clone --depth=1 https://github.com/$GITHUB_REPOSITORY.git -b $GITHUB_REF_NAME $GITHUB_ACTOR
-          cp ./$GITHUB_ACTOR/zram_patch/001-lz4.patch ./common/
-          cp ./$GITHUB_ACTOR/zram_patch/002-zstd.patch ./common/
-          cd ./common
-          patch -p1 -F 3 < 001-lz4.patch || true
-          patch -p1 -F 3 < 002-zstd.patch || true
+          cd kernel_workspace/common
+          bash "$APPLY_PATCH" "$PATCH_DIR/zram_patch/001-lz4.patch"
+          bash "$APPLY_PATCH" "$PATCH_DIR/zram_patch/002-zstd.patch"
 
       - name: 应用 lz4kd 补丁
         if: inputs.lz4kd_enable
         run: |
           echo "正在添加lz4kd补丁…"
           cd kernel_workspace/common
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/lz4kd.patch
-          patch -p1 -F 3 < lz4kd.patch || true
+          bash "$APPLY_PATCH" "$PATCH_DIR/other_patch/lz4kd.patch"
           
       - name: 添加SUSFS 配置项
         if: inputs.susfs_enable
@@ -388,8 +392,7 @@ jobs:
           echo "CONFIG_ANDROID_BINDER_IPC_RUST=m" >> ./common/arch/arm64/configs/gki_defconfig
           # 应用 CVE_2026_43499 修复补丁（新版内核源码已应用补丁，无需再应用）
           # cd common
-          # wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/cve-2026-43499-rtmutex-6.12.patch
-          # patch -p1 -F 3 < cve-2026-43499-rtmutex-6.12.patch
+          # bash "$APPLY_PATCH" "$PATCH_DIR/other_patch/cve-2026-43499-rtmutex-6.12.patch"
           
       - name: 启用网络功能增强优化配置
         if: inputs.better_net
@@ -422,8 +425,7 @@ jobs:
           echo "CONFIG_IP6_NF_TARGET_MASQUERADE=y" >> ./common/arch/arm64/configs/gki_defconfig
           #由于部分机型的vintf兼容性检测规则，在开启CONFIG_IP6_NF_NAT后开机会出现"您的设备内部出现了问题。请联系您的设备制造商了解详情。"的提示，故添加一个配置修复补丁，在编译内核时隐藏CONFIG_IP6_NF_NAT=y但不影响对应功能编译
           cd common
-          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/config.patch
-          patch -p1 -F 3 < config.patch || true
+          bash "$APPLY_PATCH" "$PATCH_DIR/other_patch/config.patch"
 
       - name: 添加 BBR 等一系列拥塞控制算法
         run: |
@@ -471,17 +473,13 @@ jobs:
             echo "正在启用 Droidspaces 容器支持..."
             cd kernel_workspace/common
             # 应用 Droidspaces 容器必须补丁
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/fix_sysvipc_kabi_a16-6.12.patch
-            patch -p1 -F 3 < fix_sysvipc_kabi_a16-6.12.patch || true
+            bash "$APPLY_PATCH" "$PATCH_DIR/droidspaces_patch/fix_sysvipc_kabi_a16-6.12.patch"
             # 修补 oplus_bsp_midas 行为，避免开机崩溃
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/fix_oplus_bsp_midas.patch
-            patch -p1 -F 3 < fix_oplus_bsp_midas.patch || true
+            bash "$APPLY_PATCH" "$PATCH_DIR/droidspaces_patch/fix_oplus_bsp_midas.patch"
             # 修补 oplus_bsp_sched_assist 数组越界访问导致的运行随机崩溃
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/ddl_hit_hook.patch
-            patch -p1 -F 3 < ddl_hit_hook.patch || true
+            bash "$APPLY_PATCH" "$PATCH_DIR/droidspaces_patch/ddl_hit_hook.patch"
             # 应用 NTSync 补丁
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/droidspaces_patch/ntsync_compat_${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch
-            patch -p1 -F 3 < ntsync_compat_${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
+            bash "$APPLY_PATCH" "$PATCH_DIR/droidspaces_patch/ntsync_compat_${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
             # 开启 Droidspaces 容器所需内核支持
             echo "CONFIG_PID_NS=y" >> ./arch/arm64/configs/gki_defconfig
             echo "CONFIG_IPC_NS=y" >> ./arch/arm64/configs/gki_defconfig
@@ -508,8 +506,7 @@ jobs:
               # 开启 systemd-coredump 支持
               echo "CONFIG_STATIC_USERMODEHELPER=n" >> ./arch/arm64/configs/gki_defconfig
               # 添加 Lindroid EVDI DRM 驱动
-              # wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/${{ env.KERNEL_VERSION }}/droidspaces_patch/evdi_drm.patch
-              # patch -p1 -F 3 < evdi_drm.patch || true
+              # bash "$APPLY_PATCH" "$PATCH_DIR/droidspaces_patch/evdi_drm.patch"
               # echo "CONFIG_DRM_LINDROID_EVDI=y" >> ./arch/arm64/configs/gki_defconfig
             fi
           fi
